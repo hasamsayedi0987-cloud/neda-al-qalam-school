@@ -8,7 +8,11 @@
 
 import QRCode from 'qrcode';
 import { jalaliNowDisplay, toPersianDigits } from '@/lib/jalali';
-import { printRawHtml } from './exports';
+import {
+  printRawHtml,
+  isMobileBrowser,
+  openPrintWindow,
+} from './exports';
 import { apiSend } from '@/lib/client/api';
 import { SIGN_STAMP_DATA_URL } from './sign-stamp-data';
 
@@ -349,6 +353,15 @@ export async function buildIdCardsSheet(
 /* ─── چاپ مستقیم ─── */
 
 export async function printIdCards(cards: IdCardData[], school: IdCardSchoolInfo): Promise<void> {
-  const html = await buildIdCardsSheet(cards, school);
-  printRawHtml('کارت‌های هویت', html);
+  // پنجرهٔ چاپ باید همزمان با کلیک کاربر و «پیش از هر await» باز شود — وگرنه مرورگر
+  // موبایل آن را Popup می‌داند و مسدود می‌کند و PDF سفید ذخیره می‌شود.
+  const win = isMobileBrowser() ? openPrintWindow() : null;
+  let html: string;
+  try {
+    html = await buildIdCardsSheet(cards, school);
+  } catch (e) {
+    win?.close();
+    throw e;
+  }
+  printRawHtml('کارت‌های هویت', html, { win });
 }
