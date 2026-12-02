@@ -9,6 +9,14 @@
  *  - لوگوها و خطوط سربرگ رسمی از تنظیمات مکتب می‌آیند (schoolLogo / emblemLogo / govHeader…)
  *  - جهت کاغذ (portrait / landscape) برای هر سند قابل انتخاب است
  *  - اسناد رسمی وزارت معارف (ورق نشریه، خلیجدول، اطلاع‌نامه) در official-docs.ts
+ *
+ * نسخهٔ ۳.۱۱.۰ — رفع «ورق سفید PDF» در موبایل:
+ *  - چاپ از iframe پنهان در کروم اندروید و سافاری iOS ورق خالی/سفید تحویل می‌داد، چون
+ *    مرورگر موبایل محتوای offscreen را در پیش‌نمای چاپ نقاشی نمی‌کند
+ *  - حالا در موبایل سند در «پنجرهٔ واقعی» باز می‌شود و از همان‌جا چاپ می‌شود؛ پنجره باید
+ *    پیش از هر await و در زنجیرهٔ کلیک کاربر باز شود (openPrintWindow) تا Popup مسدود نشود
+ *  - در هر دو مسیر (پنجره/iframe) چاپ پس از بارگیری کامل فونت‌ها و تصاویر انجام می‌شود
+ *    (waitForDocAssets با سقف زمانی) — دیگر روی نت کند ورق ناقص چاپ نمی‌شود
  */
 
 const FONT_CSS = `
@@ -167,32 +175,114 @@ export function printDocument(title: string, bodyHtml: string, opts?: { orientat
   printRawHtml(title, html);
 }
 
-/** چاپ HTML خام (سندهای رسمی که سربرگ و استایل خودشان را دارند) */
-export function printRawHtml(title: string, html: string) {
-  const iframe = document.createElement('iframe');
-  iframe.style.position = 'fixed';
-  iframe.style.right = '-10000px';
-  iframe.style.width = '1100px';
-  iframe.style.height = '800px';
-  document.body.appendChild(iframe);
-  const doc = iframe.contentDocument;
-  if (!doc) return;
-  doc.open();
-  doc.write(html);
-  doc.close();
-  const doPrint = () => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } finally {
-      setTimeout(() => document.body.removeChild(iframe), 1500);
+/** تشخیص کلاینت موبایل — چاپ از iframe پنهان در کروم اندروید و سافاری iOS «ورق سفید»
+ * تحویل می‌دهد، چون مرورگر موبایل محتوای offscreen را در پیش‌نمای چاپ نقاشی نمی‌کند. */
+export function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const ipadOs = navigator.maxTouchPoints > 1 && /Macintosh/.test(ua); // iPadOS خود را Mac معرفی می‌کند
+  return /Android|iPhone|iPad|iPod|Opera Mini|IEMobile/i.test(ua) || ipadOs;
+}
+
+/** بازکردن پنجرهٔ چاپ با پیام «در حال آماده‌سازی» — باید همزمان در زنجیرهٔ کلیک کاربر و
+ * پیش از هر await صدا زده شود، وگرنه مرورگر آن را Popup می‌داند و مسدود می‌کند. */
+export function openPrintWindow(): Window | null {
+  try {
+    const w = window.open('', '_blank');
+    if (w && w.document) {
+      const d = w.document;
+      d.open();
+      d.write('<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><title>در حال آماده‌سازی چاپ…</title></head>'
+        + '<body style="font-family:sans-serif;padding:2rem;color:#475569;background:#fff">در حال آماده‌سازی ورق چاپ… لطفاً صبر کنید.</body></html>');
+      d.close();
     }
-  };
-  if (iframe.contentWindow?.document.readyState === 'complete') {
-    setTimeout(doPrint, 350);
-  } else {
-    iframe.onload = () => setTimeout(doPrint, 350);
+    return w;
+  } catch {
+    return null;
   }
+}
+
+/** صبر برای بارگیری کامل فونت‌ها و تصاویر سند (با سقف زمانی) — جلوگیری از چاپ ناقص/سفید
+ * روی نت کند؛ فونت وزیرمتن، لوگو و عکس‌ها پیش از فرمان چاپ آماده می‌شوند. */
+function waitForDocAssets(doc: Document, timeoutMs = 5000): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+  try {
+    const fonts = (doc as Document & { fonts?: { ready?: Promise<unknown> } }).fonts;
+    if (fonts?.ready) tasks.push(fonts.ready);
+  } catch { /* مرورگر قدیمی */ }
+  for (const img of Array.from(doc.images || [])) {
+    if (img.complete) continue;
+    tasks.push(new Promise<void>((res) => {
+      img.onload = () => res();
+      img.onerror = () => res();
+    }));
+  }
+  return Promise.race([
+    Promise.all(tasks).then(() => undefined),
+    new Promise<void>((res) => setTimeout(res, timeoutMs)),
+  ]);
+}
+
+/** چاپ HTML خام (سندهای رسمی که سربرگ و استایل خودشان را دارند)
+ *  موبایل: سند در «پنجرهٔ واقعی» باز و از همان‌جا چاپ می‌شود — چاپ از iframe پنهان در
+ *  کروم اندروید/سافاری iOS ورق سفید می‌سازد. opts.win: پنجره‌ای که پیش از هر await در
+ *  زنجیرهٔ کلیک باز شده (تا Popup مسدود نشود). دسکتاپ: همان روش iframe پنهان. */
+export function printRawHtml(title: string, html: string, opts?: { win?: Window | null }) {
+  void title;
+  const printViaWindow = (w: Window) => {
+    const d = w.document;
+    d.open();
+    d.write(html);
+    d.close();
+    const go = () => {
+      try {
+        w.focus();
+        w.print();
+      } catch { /* WebView بدون پشتیبانی چاپ */ }
+    };
+    const ready = () => void waitForDocAssets(d).then(() => setTimeout(go, 250));
+    if (d.readyState === 'complete') ready();
+    else w.addEventListener('load', () => ready(), { once: true });
+  };
+
+  const printViaIframe = () => {
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '-10000px';
+    iframe.style.width = '1100px';
+    iframe.style.height = '800px';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument;
+    if (!doc) return;
+    doc.open();
+    doc.write(html);
+    doc.close();
+    const doPrint = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(() => document.body.removeChild(iframe), 1500);
+      }
+    };
+    const ready = () => void waitForDocAssets(doc).then(() => setTimeout(doPrint, 350));
+    if (doc.readyState === 'complete') ready();
+    else iframe.onload = () => ready();
+  };
+
+  if (isMobileBrowser()) {
+    let w = opts?.win || null;
+    if (!w) w = openPrintWindow();
+    if (w) {
+      printViaWindow(w);
+      return;
+    }
+    // پنجره مسدود شد — راهنمایی کاربر و بازگشت به روش قدیمی iframe
+    try {
+      alert('مرورگر، باز شدن پنجرهٔ چاپ را مسدود کرد. لطفاً Popup را برای این سایت Allow کنید و دوباره چاپ را بزنید؛ در غیر آن PDF ممکن است سفید ذخیره شود.');
+    } catch { /* حالت بی‌صدا */ }
+  }
+  printViaIframe();
 }
 
 /** خروجی Word (.doc) */
